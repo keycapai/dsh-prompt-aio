@@ -1,5 +1,9 @@
 # dsh-tool-control
 
+## 预览
+
+![dsh-tool-control](docs/preview.svg)
+
 让模型按需查看工具说明，而不是每次都把全部工具的完整 schema 塞进上下文。
 
 ## 它解决什么问题

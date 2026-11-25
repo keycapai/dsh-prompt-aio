@@ -1,5 +1,9 @@
 # dsh-skill-control
 
+## 预览
+
+![dsh-skill-control](docs/preview.svg)
+
 > 把 Skill 管理从「系统提示词管理」（dsh-prompt-control）中分离出来，像 dsh-tool-control 管理工具一样管理技能目录：可完整介绍、只显示名字、隐藏或禁用，并提供 `skill_search` / `skill_catalog` 搜索工具按需发现。
 
 ## 为什么需要它

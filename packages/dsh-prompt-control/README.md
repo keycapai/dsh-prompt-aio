@@ -1,5 +1,9 @@
 # dsh-prompt-control
 
+## 预览
+
+![dsh-prompt-control](docs/preview.svg)
+
 系统提示词管理插件（System Prompt Control），面向 DeepSeek Harness 的全局系统提示词精细化管理、在线编辑与智能优化套件。
 
 ---

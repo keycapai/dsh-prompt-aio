@@ -17,7 +17,8 @@
     "skills/**",
     "cordis.patch.yml",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "docs"
   ],
   "icon": "./icon.svg",
   "dependencies": {

@@ -1,11 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M10 11h16M10 17.5h10M10 24h13" stroke="url(#grad_prompt_control)" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="24.5" cy="17.5" r="3.4" fill="#fff" stroke="url(#grad_prompt_control)" stroke-width="2.4"/>
   <defs>
-    <linearGradient id="pg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#3b82f6" />
-      <stop offset="100%" stop-color="#8b5cf6" />
+    <linearGradient id="grad_prompt_control" x1="8" y1="8" x2="30" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8FA8FF" />
+      <stop offset="1" stop-color="#4A65E8" />
     </linearGradient>
   </defs>
-  <rect x="4" y="4" width="40" height="40" rx="10" fill="url(#pg-grad)" />
-  <path d="M14 16h20M14 24h14M14 32h18" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
-  <circle cx="34" cy="24" r="3" fill="#22c55e" />
 </svg>

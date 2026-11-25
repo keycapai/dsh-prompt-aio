@@ -1,5 +1,9 @@
 # dsh-prompt-aio
 
+## 预览
+
+![dsh-prompt-aio](docs/preview.svg)
+
 DSH Prompt AIO — 一元包 + 三子包，一次安装三套上下文管控。
 
 ## 架构（4 个 npm 包）
