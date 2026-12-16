@@ -129,7 +129,17 @@ window.__ModuleLoader__.load({
         statsSummary: '{prefix}{total} 个工具 · {resident} 保留 · {stub} 只留名字 · {hidden} 隐藏 · {called} 个有调用记录{history}',
         historySessions: '（已载入 {count} 个历史会话）',
         statsDisabled: '{prefix}瘦身未启用 · 提示词包含全部工具（约 {tokens} tokens）',
-        statsSaved: '{prefix}工具上下文：原 {full} → 现 {prompt} tokens（节省 {percent}% · 约 {saved} tokens）'
+        statsSaved: '{prefix}工具上下文：原 {full} → 现 {prompt} tokens（节省 {percent}% · 约 {saved} tokens）',
+        cliBridge: '命令行桥',
+        cliBridgeDesc: '让每个工具也能用 shell 命令调用：dsh-tool call <名字> <json>。调用只花输出，不花 JSON Schema。子代理类工具默认不走桥（桥不写会话时间线，子代理会在界面上失去归属）。',
+        cliBridgeSwitch: '启用命令行桥 dsh-tool',
+        cliBridgeOn: '已启用',
+        cliBridgeOff: '已停用',
+        cliBridgeExclude: '桥不接管的工具',
+        cliBridgeExcludeDesc: '逗号或空格分隔。这些工具只能原生调用：tool_search 与工具列表照常显示它们，只是 dsh-tool 不提供。',
+        cliBridgeExcludePlaceholder: 'subagent, spawn_teammate, send_message…',
+        cliBridgeExcludeReset: '恢复默认',
+        cliBridgeExcludeResetTitle: '恢复为子代理类工具的默认排除清单'
       },
       en: {
         sectionTitle: 'Tool control',
@@ -197,7 +207,17 @@ window.__ModuleLoader__.load({
         statsSummary: '{prefix}{total} tools · {resident} full · {stub} stub · {hidden} hidden · {called} called{history}',
         historySessions: ' (loaded {count} historical sessions)',
         statsDisabled: '{prefix}Reduction off · Prompt includes all tools (~{tokens} tokens)',
-        statsSaved: '{prefix}Context: original {full} → current {prompt} tokens ({percent}% saved · ~{saved} tokens)'
+        statsSaved: '{prefix}Context: original {full} → current {prompt} tokens ({percent}% saved · ~{saved} tokens)',
+        cliBridge: 'Command-line bridge',
+        cliBridgeDesc: 'Every tool is also callable as a shell command: dsh-tool call <name> <json>. A call costs its output instead of its JSON Schema. Subagent tools are excluded by default — the bridge does not write the session timeline, so a teammate spawned through it would lose its parent in the UI.',
+        cliBridgeSwitch: 'Enable the dsh-tool bridge',
+        cliBridgeOn: 'On',
+        cliBridgeOff: 'Off',
+        cliBridgeExclude: 'Tools the bridge must not reach',
+        cliBridgeExcludeDesc: 'Comma or space separated. These stay native-only: tool_search and the tool list still show them, dsh-tool just refuses.',
+        cliBridgeExcludePlaceholder: 'subagent, spawn_teammate, send_message…',
+        cliBridgeExcludeReset: 'Reset',
+        cliBridgeExcludeResetTitle: 'Restore the default subagent-family exclusion list'
       }
     }
 
@@ -352,6 +372,20 @@ window.__ModuleLoader__.load({
       return el('span', { style: { fontSize: '10px' } }, props.children)
     }
 
+    /**
+     * Split a free-form list field into trimmed, non-empty entries.
+     *
+     * The exclusion list is edited as text because a repeatable input is more
+     * chrome than this row deserves. Splitting on commas AND whitespace means
+     * both "a, b" and "a b" work, which is what people type.
+     */
+    function parseList(text) {
+      return String(text || '')
+        .split(/[,\s]+/)
+        .map(function (part) { return part.trim() })
+        .filter(function (part) { return part.length > 0 })
+    }
+
     // ── the live tool inventory ──────────────────────────────────────────────
     // The tool list lives in the HOST, not in the config schema, so it comes
     // over the plugin's own HTTP route. Fetched on demand (and refreshable),
@@ -360,7 +394,7 @@ window.__ModuleLoader__.load({
     var TOOLS_ROUTE = '/api/dsh-tool-control/tools'
 
     function useTools(manualTick) {
-      var pair = React.useState({ status: 'loading', tools: [], presets: [], historyStats: null, contextStats: null, error: null })
+      var pair = React.useState({ status: 'loading', tools: [], presets: [], historyStats: null, contextStats: null, cliBridgeDefaults: [], error: null })
       var state = pair[0]
       var setState = pair[1]
 
@@ -376,6 +410,7 @@ window.__ModuleLoader__.load({
             presets: prev.presets,
             historyStats: prev.historyStats,
             contextStats: prev.contextStats,
+            cliBridgeDefaults: prev.cliBridgeDefaults,
             error: null,
           }
         })
@@ -402,12 +437,16 @@ window.__ModuleLoader__.load({
               presets: Array.isArray(value.presets) ? value.presets : [],
               historyStats: value.historyStats || null,
               contextStats: value.contextStats || null,
+              // The default exclusion list belongs to the Host, not to this
+              // card: an empty stored list means "use these", so the field
+              // has to show the list actually being enforced.
+              cliBridgeDefaults: Array.isArray(value.cliBridgeDefaults) ? value.cliBridgeDefaults : [],
               error: null,
             })
           })
           .catch(function (err) {
             if (timer) clearTimeout(timer)
-            setState({ status: 'failed', tools: [], presets: [], historyStats: null, contextStats: null, error: String(err && err.message ? err.message : err) })
+            setState({ status: 'failed', tools: [], presets: [], historyStats: null, contextStats: null, cliBridgeDefaults: [], error: String(err && err.message ? err.message : err) })
           })
       }, [])
 
@@ -436,6 +475,10 @@ window.__ModuleLoader__.load({
               presets: Array.isArray(value.presets) ? value.presets : [],
               historyStats: value.historyStats || null,
               contextStats: value.contextStats || null,
+              // The default exclusion list belongs to the Host, not to this
+              // card: an empty stored list means "use these", so the field
+              // has to show the list actually being enforced.
+              cliBridgeDefaults: Array.isArray(value.cliBridgeDefaults) ? value.cliBridgeDefaults : [],
               error: null,
             })
           })
@@ -625,6 +668,10 @@ window.__ModuleLoader__.load({
       var toolModes = value.toolModes !== null && typeof value.toolModes === 'object' && !Array.isArray(value.toolModes)
         ? value.toolModes : {}
       var fallbackMode = typeof value.fallbackMode === 'string' ? value.fallbackMode : 'full'
+      // The bridge block is a single volatile field, so the card reads and
+      // writes it whole: a partial write would drop the fields it did not name.
+      var cliBridge = value.cliBridge !== null && typeof value.cliBridge === 'object' && !Array.isArray(value.cliBridge)
+        ? value.cliBridge : {}
       var toolOrder = Array.isArray(value.toolOrder)
         ? value.toolOrder.filter(function (n) { return typeof n === 'string' })
         : []
@@ -871,6 +918,45 @@ window.__ModuleLoader__.load({
               onChange: function (next) { setField('fallbackMode', next) },
             }),
           }),
+          // ── the command-line bridge ───────────────────────────────────────
+          // This switch is LIVE, unlike every other field on this card: the
+          // Host declares `cliBridge` as a volatile block, so the write commits
+          // in place and the plugin starts or stops its poll loop without a
+          // fiber restart. Nothing here needs to know that — it just writes the
+          // field and the snapshot comes back with the new value.
+          el(Row, {
+            title: t('cliBridge'),
+            desc: t('cliBridgeDesc'),
+            control: el(Switch, {
+              checked: cliBridge.enabled, disabled: disabled, label: t('cliBridgeSwitch'),
+              onChange: function (next) { setField('cliBridge', { ...cliBridge, enabled: next }) },
+            }),
+          }),
+          cliBridge.enabled
+            ? el(Row, {
+                title: t('cliBridgeExclude'),
+                desc: t('cliBridgeExcludeDesc'),
+                control: el('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+                  el(TextInput, {
+                    // An empty stored list means "use the defaults", so the box
+                    // shows the defaults the Host is actually enforcing rather
+                    // than an empty field that reads as "nothing excluded".
+                    value: (Array.isArray(cliBridge.exclude) && cliBridge.exclude.length > 0
+                      ? cliBridge.exclude
+                      : (inventory.cliBridgeDefaults || [])).join(', '),
+                    disabled: disabled,
+                    placeholder: t('cliBridgeExcludePlaceholder'),
+                    onChange: function (val) {
+                      setField('cliBridge', { ...cliBridge, exclude: parseList(val) })
+                    },
+                  }),
+                  el('button', {
+                    type: 'button', disabled: disabled, className: 'dsh-tg-link',
+                    title: t('cliBridgeExcludeResetTitle'),
+                    onClick: function () { setField('cliBridge', { ...cliBridge, exclude: [] }) },
+                  }, t('cliBridgeExcludeReset')))
+              })
+            : null,
           el('div', { style: BLOCK_STYLE },
             el('div', { style: ROW_HEAD_STYLE },
               el('div', { style: TITLE_STYLE }, t('perToolSettings')),

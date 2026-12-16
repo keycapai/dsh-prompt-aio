@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-aio",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "DSH Prompt AIO — meta bundle installing prompt_control, skill_control and tool_control as one unit. Four npm packages, one-command install.",
   "type": "module",
   "main": "./lib/index.js",
@@ -31,7 +31,7 @@
   "dependencies": {
     "dsh-prompt-control": "^0.6.1",
     "dsh-skill-control": "^0.1.1",
-    "dsh-tool-control": "^1.8.4"
+    "dsh-tool-control": "^1.9.2"
   },
   "dsh": {
     "bundle": {

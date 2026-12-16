@@ -115,6 +115,49 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import z from "@deepseek-ai/schemastery";
+import { createBridge } from "./bridge.js";
+
+/**
+ * Tool-name blocklist applied to the CLI bridge ONLY.
+ *
+ * The bridge dispatches through the same registry a native call reaches, but
+ * it deliberately does NOT write to the session timeline (its output is the
+ * bash stdout). For most tools that is exactly the trade we want. For the
+ * subagent family it is not: a `spawn_teammate` / `subagent` / `send_message`
+ * dispatched this way creates or steers a teammate that the Web GUI has no
+ * parent tool call to attach, so the front end renders an orphaned session and
+ * the "who spawned this" relation is lost.
+ *
+ * So those tools stay native-only. This is a bridge-side list, not a tool
+ * mode: `tool_search`, `tool_catalog` and the settings card still see every
+ * tool, and a native call is never affected.
+ */
+const SUBAGENT_FAMILY = Object.freeze([
+	"subagent",
+	"subagent_fork",
+	"subagent_codex",
+	"subagent_claude_code",
+	"spawn_teammate",
+	"list_agents",
+	"send_message",
+	"interrupt_agent",
+	"wait_agent",
+	"team_task_create",
+	"team_task_list",
+	"team_task_get",
+	"team_task_update",
+]);
+
+/** Defaults for the `cliBridge` block, shared by the schema and the resolver. */
+const DEFAULT_CLI_BRIDGE = Object.freeze({
+	enabled: false,
+	spoolRoot: "",
+	pollMs: 25,
+	callTimeoutMs: 120000,
+	maxConcurrent: 4,
+	promptNotice: true,
+	exclude: SUBAGENT_FAMILY,
+});
 
 /**
  * Runtime defaults. Authoritative for every field the schemastery `Config`
@@ -921,6 +964,38 @@ export const Config = z.object({
 	deferMcpPrefixes: z.array(z.any()).default([...DEFAULT_CONFIG.deferMcpPrefixes]),
 	deferNames: z.array(z.any()).default([...DEFAULT_CONFIG.deferNames]),
 	deferPatterns: z.array(z.any()).default([...DEFAULT_CONFIG.deferPatterns]),
+	/**
+	 * Shell-command bridge: expose every callable tool as `dsh-tool ...` so a call
+	 * costs its stdout instead of its JSON Schema. Off by default — it writes files
+	 * under the DSH home and runs a poll loop, which an operator should opt into.
+	 *
+	 * The WHOLE block is `.volatile()`, not just `enabled`. Two consequences,
+	 * both intended:
+	 *   - the settings card can render and write any of these fields, because
+	 *     `dsh-settings` only serves a field whose path is volatile
+	 *     (`isVolatilePath`), and a volatile ANCESTOR covers every child path;
+	 *   - flipping the switch commits in place and the loader emits
+	 *     `loader/volatile-update` INSTEAD of restarting this fiber, so the
+	 *     bridge starts and stops live. That is the only way a switch can work
+	 *     here: a fiber restart would re-run `apply`, but the loop it just
+	 *     started would also die with the previous generation's effects, so the
+	 *     operator would see a switch that needs a restart after all.
+	 *
+	 * `exclude` is the tool-name blocklist for the bridge. Subagent-family tools
+	 * live there by default: the bridge dispatches without writing to the
+	 * session timeline, so a teammate spawned through it would appear in the Web
+	 * GUI as a parentless session. Native calls are unaffected — this list is
+	 * bridge-only, and `tool_search` / the settings card still show every tool.
+	 */
+	cliBridge: z.object({
+		enabled: z.boolean().default(false),
+		spoolRoot: z.string().default(""),
+		pollMs: z.number().default(25),
+		callTimeoutMs: z.number().default(120000),
+		maxConcurrent: z.number().default(4),
+		promptNotice: z.boolean().default(true),
+		exclude: z.array(z.string()).default([...DEFAULT_CLI_BRIDGE.exclude]),
+	}).volatile().default({ ...DEFAULT_CLI_BRIDGE }),
 });
 
 /** Validate one mode value, falling back to the default with a warning. */
@@ -1074,6 +1149,51 @@ function resolveConfig(raw) {
 		),
 		minSchemaBytes: num(value.minSchemaBytes, DEFAULT_CONFIG.minSchemaBytes),
 		promptNotice: bool(value.promptNotice, DEFAULT_CONFIG.promptNotice),
+		cliBridge: resolveBridgeConfig(value.cliBridge),
+	};
+}
+
+/**
+ * Normalize the shell-command bridge section.
+ *
+ * Every field degrades to its default rather than throwing: this block is
+ * written from a settings form, and a bad number must not take the tool
+ * surface down with it. An empty `spoolRoot` means "use the default under the
+ * DSH home" — resolved by the bridge, not here, so a moved home still works.
+ *
+ * @param candidate - the raw persisted value.
+ * @returns the normalized bridge config.
+ */
+function resolveBridgeConfig(candidate) {
+	// The whole `cliBridge` block is a `.volatile()` field, so the value that
+	// arrives here is a live reference (`{ get(), [write] }`), not a plain
+	// object. Unwrapping is what makes a settings-card edit visible to the very
+	// next read instead of at the next activation.
+	const unwrapped = unwrapVolatile(candidate);
+	const source = unwrapped !== null && typeof unwrapped === "object" ? unwrapped : {};
+	const positive = (value, fallback) =>
+		typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+	return {
+		enabled: source.enabled === true,
+		spoolRoot: typeof source.spoolRoot === "string" ? source.spoolRoot : "",
+		pollMs: positive(source.pollMs, 25),
+		callTimeoutMs: positive(source.callTimeoutMs, 120000),
+		maxConcurrent: positive(source.maxConcurrent, 4),
+		promptNotice: source.promptNotice !== false,
+		// An operator-written list REPLACES the default rather than extending
+		// it — but an EMPTY list falls back to the default, not to "no
+		// exclusions". That asymmetry is deliberate: clearing a text box is one
+		// keystroke away from accidentally handing the bridge the subagent
+		// tools, and the failure mode of that mistake is a front end full of
+		// orphaned teammate sessions. So "nothing excluded" is not expressible
+		// from the card, and the card's Reset button is just "clear the box".
+		exclude: (() => {
+			const written = (Array.isArray(source.exclude) ? source.exclude : [])
+				.filter((name) => typeof name === "string")
+				.map((name) => name.trim())
+				.filter((name) => name.length > 0);
+			return written.length > 0 ? [...new Set(written)] : [...DEFAULT_CLI_BRIDGE.exclude];
+		})(),
 	};
 }
 
@@ -1376,6 +1496,27 @@ function persistenceNote(saved) {
  * Allows the AI model/agent to inspect tool reduction states, query token savings,
  * and dynamically adjust visibility (full / hidden / stub / name / disabled) for any tool.
  */
+/**
+ * Normalize the `cliBridge` block from a raw or live config value.
+ *
+ * Exported because it is the one piece of the bridge's configuration logic
+ * worth testing on its own: the exclusion list's "empty means defaults" rule
+ * and the volatile unwrapping are both easy to get subtly wrong, and both are
+ * invisible until a teammate appears in the UI with no parent.
+ *
+ * @param candidate - a plain object, a volatile reference, or nothing.
+ * @returns the normalized bridge config.
+ */
+export { resolveBridgeConfig };
+
+/**
+ * The subagent-family tool names the bridge refuses by default.
+ *
+ * Exported for the same reason: the settings card offers a Reset button whose
+ * meaning has to match what the Host actually enforces.
+ */
+export const CLI_BRIDGE_DEFAULT_EXCLUDE = SUBAGENT_FAMILY;
+
 export function createControlTool(lookup) {
 	const ACTIONS = ["list", "get", "set_mode", "set_fallback", "reset", "stats"];
 	return {
@@ -1634,6 +1775,108 @@ export function createControlTool(lookup) {
 }
 
 /**
+ * Search the live registry.
+ *
+ * Extracted from `tool_search` so the shell-command bridge and the tool itself
+ * run the SAME ranking, filtering and visibility rules. Two implementations
+ * would drift, and a bridge that ranks differently from the tool the model
+ * already trusts is worse than no bridge.
+ *
+ * @param query - raw search text.
+ * @param [args] - `{ regex, details, deferOnly, limit }`.
+ * @param [scope] - the viewing agent, for a scoped registry view.
+ * @param lookup - `{ entries(scope), modeOf(name, definition) }`.
+ * @returns `{ query, matches, total, tools }`.
+ */
+function searchEntries(query, args = {}, scope, lookup) {
+	const all = lookup.entries(scope);
+	const limit = Math.min(Math.max(Number.isInteger(args.limit) ? args.limit : 12, 1), 100);
+	const deferOnly = args.deferOnly === true;
+	const details = args.details === true;
+
+	let test;
+	if (args.regex === true) {
+		let pattern;
+		try {
+			pattern = new RegExp(query, "iu");
+		} catch (error) {
+			throw new Error(`invalid regex ${JSON.stringify(query)}: ${error.message}`);
+		}
+		// A RegExp instance is not callable in strict mode, so wrap it.
+		test = (name, blob) => pattern.test(name) || pattern.test(blob);
+	} else {
+		const lowered = String(query ?? "").toLowerCase();
+		test = (name, blob) => scoreMatch(lowered, name, blob) > 0;
+	}
+
+	const ranked = [];
+	for (const entry of all) {
+		// The mode is resolved here, from live config, rather than read off
+		// the record: reduction happens per assembly, so a cached flag would
+		// go stale the moment the operator switches modes.
+		const mode = lookup.modeOf(entry.name, entry.definition);
+		// A disabled tool is not merely unreduced — it is out of service, so
+		// advertising it here would hand the model a name that cannot be
+		// called. `hidden` deliberately DOES appear: that is how the model
+		// discovers it.
+		if (mode === "disabled") continue;
+		if (deferOnly && mode === "full") continue;
+		const blob = searchBlob(entry.name, entry.definition);
+		if (!test(entry.name, blob)) continue;
+		ranked.push({
+			...entry,
+			mode,
+			rank: args.regex === true ? 1 : scoreMatch(String(query ?? "").toLowerCase(), entry.name, blob),
+		});
+	}
+	ranked.sort((a, b) => b.rank - a.rank || a.name.localeCompare(b.name));
+
+	const tools = ranked.slice(0, limit).map((entry) => ({
+		name: entry.name,
+		description: summarise(entry.definition?.description),
+		// "deferred" means the model does not currently see this tool\'s full
+		// specification. Every such tool remains CALLABLE — the field reports
+		// prompt visibility, not availability.
+		deferred: entry.mode !== "full",
+		...(details ? { schema: { parameters: entry.definition?.parameters ?? {} } } : {}),
+	}));
+
+	return { query, matches: tools.length, total: ranked.length, tools };
+}
+
+/**
+ * Bucket every callable tool by how much of its schema the prompt carries.
+ *
+ * @param [args] - `{ deferredOnly }`.
+ * @param lookup - `{ entries(scope), modeOf(name, definition) }`.
+ * @returns `{ loaded, reduced, hidden }`, each sorted.
+ */
+function catalogEntries(args = {}, lookup) {
+	const deferOnly = args.deferredOnly === true;
+	const all = lookup.entries(undefined);
+	const loaded = [];
+	const reduced = [];
+	const hidden = [];
+	// All three buckets are CALLABLE; they differ only in how much of the
+	// specification is currently shown to the model. Modes come from live
+	// config so the catalog tracks a settings-page change too.
+	for (const entry of all) {
+		const mode = lookup.modeOf(entry.name, entry.definition);
+		// Disabled tools are absent from the catalog entirely: listing them
+		// would suggest a capability the model cannot use.
+		if (mode === "disabled") continue;
+		if (mode === "hidden") hidden.push(entry.name);
+		else if (mode === "stub" || mode === "name") reduced.push(entry.name);
+		else if (!deferOnly) loaded.push(entry.name);
+	}
+	loaded.sort();
+	reduced.sort();
+	hidden.sort();
+	if (deferOnly) return { loaded: [], reduced, hidden };
+	return { loaded, reduced, hidden };
+}
+
+/**
  * Build the `tool_search` definition. Reads live registry state through the
  * closures below, so it always reflects tools registered after activation.
  */
@@ -1714,62 +1957,7 @@ function createSearchTool(lookup) {
 			render: (_args, value) => [{ type: "text", text: renderSearchResult(value) }],
 		},
 		execute(args, exec) {
-			const scope = exec.agent;
-			const all = lookup.entries(scope);
-			const limit = Math.min(Math.max(Number.isInteger(args.limit) ? args.limit : 12, 1), 100);
-			const deferOnly = args.deferOnly === true;
-			const details = args.details === true;
-
-			let test;
-			if (args.regex === true) {
-				let pattern;
-				try {
-					pattern = new RegExp(args.query, "iu");
-				} catch (error) {
-					throw new Error(`invalid regex ${JSON.stringify(args.query)}: ${error.message}`);
-				}
-				// A RegExp instance is not callable in strict mode, so wrap it.
-				test = (name, blob) => pattern.test(name) || pattern.test(blob);
-			} else {
-				const query = args.query.toLowerCase();
-				test = (name, blob) => scoreMatch(query, name, blob) > 0;
-			}
-
-			const ranked = [];
-			for (const entry of all) {
-				// The mode is resolved here, from live config, rather than read
-				// off the record: reduction happens per assembly, so a cached
-				// flag would go stale the moment the operator switches modes.
-				const mode = lookup.modeOf(entry.name, entry.definition);
-				// A disabled tool is not merely unreduced — it is out of service,
-				// so advertising it here would hand the model a name that cannot
-				// be called. `hidden` deliberately DOES appear: that is how the
-				// model discovers it.
-				if (mode === "disabled") continue;
-				if (deferOnly && mode === "full") continue;
-				const blob = searchBlob(entry.name, entry.definition);
-				if (!test(entry.name, blob)) continue;
-				ranked.push({
-					...entry,
-					mode,
-					rank: args.regex === true ? 1 : scoreMatch(args.query.toLowerCase(), entry.name, blob),
-				});
-			}
-			ranked.sort((a, b) => b.rank - a.rank || a.name.localeCompare(b.name));
-
-			const tools = ranked.slice(0, limit).map((entry) => ({
-				name: entry.name,
-				description: summarise(entry.definition?.description),
-				// "deferred" means the model does not currently see this tool's
-				// full specification. Every such tool remains CALLABLE — the
-				// field reports prompt visibility, not availability.
-				deferred: entry.mode !== "full",
-				...(details
-					? { schema: { parameters: entry.definition?.parameters ?? {} } }
-					: {}),
-			}));
-
-			return Promise.resolve({ query: args.query, matches: tools.length, total: ranked.length, tools });
+			return Promise.resolve(searchEntries(args.query, args, exec.agent, lookup));
 		},
 		presentCall: (args) => ({
 			card: "generic",
@@ -1825,28 +2013,7 @@ function createCatalogTool(lookup) {
 			render: (_args, value) => [{ type: "text", text: renderCatalog(value) }],
 		},
 		execute(args) {
-			const deferOnly = args.deferredOnly === true;
-			const all = lookup.entries(undefined);
-			const loaded = [];
-			const reduced = [];
-			const hidden = [];
-			// All three buckets are CALLABLE; they differ only in how much of
-			// the specification is currently shown to the model. Modes come from
-			// live config so the catalog tracks a settings-page change too.
-			for (const entry of all) {
-				const mode = lookup.modeOf(entry.name, entry.definition);
-				// Disabled tools are absent from the catalog entirely: listing
-				// them would suggest a capability the model cannot use.
-				if (mode === "disabled") continue;
-				if (mode === "hidden") hidden.push(entry.name);
-				else if (mode === "stub" || mode === "name") reduced.push(entry.name);
-				else if (!deferOnly) loaded.push(entry.name);
-			}
-			loaded.sort();
-			reduced.sort();
-			hidden.sort();
-			if (deferOnly) return Promise.resolve({ loaded: [], reduced, hidden });
-			return Promise.resolve({ loaded, reduced, hidden });
+			return Promise.resolve(catalogEntries(args, lookup));
 		},
 		presentCall: () => ({ card: "generic", title: "List tools", kind: "read" }),
 	};
@@ -1995,6 +2162,270 @@ export function apply(ctx, rawConfig) {
 		}, 1500).unref?.();
 	} catch {}
 	const tools = ctx.tools;
+
+	// ---------------------------------------------------------------------
+	// The shell-command bridge (opt-in, LIVE).
+	//
+	// `dsh-tool` exists so a tool call can cost its stdout instead of its JSON
+	// Schema. The CLI is a separate process with no access to this registry, so
+	// the dispatch happens HERE: the CLI drops a request file, this loop claims
+	// it, resolves the live agent from the session id the harness already
+	// exported into the shell, and calls the SAME registry entry a native tool
+	// call would reach. That is what makes permissions, scopes and error shapes
+	// identical rather than approximately similar.
+	//
+	// The switch is LIVE. `cliBridge` is a volatile config block, so a
+	// settings-page edit commits in place and the loader emits
+	// `loader/volatile-update` instead of restarting this fiber. The sync below
+	// therefore runs once at activation AND on every volatile update: start the
+	// loop when the option is on, stop it when it is off. Without this the
+	// switch would need a restart, which is exactly what it must not need.
+	// ---------------------------------------------------------------------
+	/**
+	 * Read the bridge config from LIVE state, not from the activation snapshot.
+	 *
+	 * `ctx.fiber.config.cliBridge` is the volatile reference the settings form
+	 * writes through, so `get()` here is what makes the switch take effect
+	 * immediately. The activation snapshot is only the fallback for a host (or a
+	 * test) that hands over a plain config object.
+	 */
+	const currentBridgeConfig = () => {
+		const live = ctx.fiber?.config;
+		const candidate = live !== undefined && live !== null ? live.cliBridge : undefined;
+		if (candidate !== undefined) return resolveBridgeConfig(candidate);
+		return config.cliBridge;
+	};
+
+	/**
+	 * Tool names the bridge must not reach, read live.
+	 *
+	 * A `Set` built per call rather than cached: this is consulted once per
+	 * request on the bridge's own poll loop, and a cache would have to be
+	 * invalidated from `loader/volatile-update` — a correctness hazard for a
+	 * saving of microseconds.
+	 */
+	const bridgeExcluded = () => new Set(currentBridgeConfig().exclude);
+
+	const bridgeEntry = fileURLToPath(new URL("./cli.js", import.meta.url));
+
+	/** The bridge instance for the current generation, if any. */
+	let bridge;
+	let bridgeFacts;
+	/** Shell-env disposer, so a live stop also retires the exported variables. */
+	let bridgeEnvDispose;
+
+	/**
+	 * Build the capability object the transport calls into.
+	 *
+	 * Every path here filters through `bridgeExcluded()`: `search`, `catalog`,
+	 * `schema` and `call`. Filtering in all four is what makes the exclusion
+	 * invisible-but-consistent — a tool the bridge cannot call must not be
+	 * advertised by the bridge either, or the model would learn a name from
+	 * `dsh-tool catalog` and then get a refusal from `dsh-tool call`.
+	 */
+	const createBridgeApi = () => {
+		// The bridge and the two search tools must agree on ranking, filtering
+		// and visibility, so they share one lookup shape over the same `seen` map.
+		// The bridge's copy hides the excluded names; `tool_search` keeps its own
+		// unfiltered lookup, because a native call is always allowed.
+		const bridgeLookup = {
+			entries: () => {
+				const excluded = bridgeExcluded();
+				return [...seen.values()].filter((entry) => !excluded.has(entry.name));
+			},
+			modeOf: (name, definition) => modeFor(name, definition),
+		};
+		const bridgeApi = {
+			resolveAgent: (sessionId) => {
+				const agents = typeof ctx.get === "function" ? ctx.get("agents", false) : undefined;
+				return typeof agents?.get === "function" ? agents.get(sessionId) : undefined;
+			},
+			dispatch: async ({ sessionId, name, arguments: args, signal }) => {
+				// Refuse an excluded tool BEFORE resolving the agent: the answer must
+				// not depend on whether this session happens to be alive.
+				if (bridgeExcluded().has(name)) {
+					const error = new Error(
+						"tool " + JSON.stringify(name) + " is not reachable through dsh-tool: it is in " +
+							"cliBridge.exclude because the CLI cannot write the session timeline it needs. " +
+							"Call it natively instead.",
+					);
+					error.code = "TOOL_EXCLUDED";
+					throw error;
+				}
+				const agents = typeof ctx.get === "function" ? ctx.get("agents", false) : undefined;
+				const agent = typeof agents?.get === "function" ? agents.get(sessionId) : undefined;
+				if (agent === undefined) {
+					throw new Error("no live agent for session " + sessionId);
+				}
+				// A fresh correlation token marks this as a nested dispatch. The registry
+				// only tests `parent !== undefined`, and a nested dispatch is exactly what
+				// this is: the same relation run_code establishes for the tools it calls,
+				// which is also what lets a PTC-preset session reach a collapsed tool.
+				const parent = Symbol("dsh-tool-cli");
+				const callId = "cli:" + sessionId + ":" + Date.now().toString(36) + ":" + Math.random().toString(36).slice(2, 8);
+				const run = () =>
+					tools.execute({
+						name,
+						callId,
+						arguments: args,
+						agent,
+						signal,
+						parent,
+					});
+				const outcome = typeof agents?.withInitiator === "function"
+					? await agents.withInitiator(agent, run)
+					: await run();
+				// Project onto plain JSON: the wire carries data, not frozen snapshots or
+				// live content objects.
+				return JSON.parse(JSON.stringify({
+					isError: outcome.isError === true,
+					content: outcome.content ?? [],
+					...outcome.error === undefined ? {} : { error: { message: String(outcome.error?.message ?? "") } },
+					...outcome.value === undefined ? {} : { value: outcome.value },
+				}));
+			},
+			search: (query, options) => searchEntries(query, options, undefined, bridgeLookup),
+			catalog: (options) => catalogEntries(options, bridgeLookup),
+			schema: (toolName) => {
+				// Same exclusion as `call`: a schema the bridge will refuse to invoke
+				// must not be readable through the bridge either.
+				if (bridgeExcluded().has(toolName)) {
+					const error = new Error(
+						"tool " + JSON.stringify(toolName) + " is not reachable through dsh-tool (cliBridge.exclude)",
+					);
+					error.code = "TOOL_EXCLUDED";
+					throw error;
+				}
+				const entry = seen.get(toolName);
+				if (entry === undefined) throw new Error("unknown tool " + JSON.stringify(toolName));
+				return { name: entry.name, description: summarise(entry.definition?.description), parameters: entry.definition?.parameters ?? {} };
+			},
+		};
+		return bridgeApi;
+	};
+
+	/** Stop the running bridge and retire the shell variables it exported. */
+	const stopBridge = () => {
+		if (typeof bridgeEnvDispose === "function") {
+			try {
+				bridgeEnvDispose();
+			} catch {}
+			bridgeEnvDispose = undefined;
+		}
+		if (bridge !== undefined) {
+			try {
+				bridge.stop();
+			} catch {}
+			bridge = undefined;
+		}
+		bridgeFacts = undefined;
+	};
+
+	/**
+	 * Bring the bridge in line with the CURRENT config: start it, or stop it.
+	 *
+	 * Idempotent on purpose — it is called at activation and again on every
+	 * volatile config update, and those can arrive in any order relative to a
+	 * start that is still awaiting its filesystem work. Supersession is decided
+	 * by INSTANCE identity (`bridge === created`), not by a call counter: a
+	 * counter would also advance on the "already running, nothing to do" path,
+	 * which would make a still-pending start believe it had been superseded and
+	 * stop the very bridge that is now current.
+	 */
+	const syncBridge = () => {
+		const wanted = currentBridgeConfig();
+		if (!wanted.enabled) {
+			stopBridge();
+			return;
+		}
+		if (bridge !== undefined) {
+			// Already running. The spool root and the poll cadence are baked into
+			// the loop, so a change to either has to restart it; a change to
+			// `exclude` or `promptNotice` is read live and needs nothing.
+			const running = bridge.stats();
+			if (
+				running.root === (wanted.spoolRoot || running.root) &&
+				running.pollMs === Math.max(5, Number(wanted.pollMs) || 25) &&
+				running.callTimeoutMs === Math.max(1000, Number(wanted.callTimeoutMs) || 120000)
+			) {
+				return;
+			}
+			stopBridge();
+		}
+		const created = createBridge({
+			api: createBridgeApi(),
+			config: { ...wanted, entry: bridgeEntry },
+			logger: ctx.logger,
+		});
+		bridge = created;
+		created.start().then(
+			(started) => {
+				// Superseded by a later sync (or by a stop): this instance is no
+				// longer the one the plugin is meant to be running.
+				if (bridge !== created) {
+					created.stop();
+					return;
+				}
+				bridgeFacts = started;
+				// The CLI finds its endpoint through the SAME mechanism the harness uses
+				// for every other DSH_* fact, so it needs no flags and no config file.
+				if (typeof ctx?.inject === "function") {
+					ctx.inject(["shellEnv"], (scoped) => {
+						const service = typeof scoped?.get === "function" ? scoped.get("shellEnv", false) : undefined;
+						if (typeof service?.register !== "function") return;
+						scoped.effect(
+							() => {
+								const dispose = service.register({
+									name: "tool-control-cli",
+									variables: {
+										DSH_TOOL_CLI_ROOT: { description: "Spool directory the dsh-tool CLI writes requests into." },
+										DSH_TOOL_CLI_BIN: { description: "Absolute path of the dsh-tool launcher for this installation." },
+										DSH_TOOL_CLI_PROTOCOL: { description: "Wire protocol version spoken by the dsh-tool bridge." },
+									},
+									resolve: () => ({
+										DSH_TOOL_CLI_ROOT: bridgeFacts?.root ?? "",
+										DSH_TOOL_CLI_BIN: bridgeFacts?.bin ?? "",
+										DSH_TOOL_CLI_PROTOCOL: String(bridgeFacts?.protocol ?? 0),
+									}),
+								});
+								// Keep a handle so a LIVE stop can retire the variables too:
+								// otherwise a shell started after the switch was turned off
+								// would still be told where a closed spool directory lives.
+								bridgeEnvDispose = typeof dispose === "function" ? dispose : undefined;
+								return dispose;
+							},
+							"tool-control.bridge-env",
+						);
+					});
+				}
+				ctx.logger?.info?.("tool-control: cli bridge listening at " + started.root);
+			},
+			(error) => {
+				ctx.logger?.warn?.("tool-control: cli bridge failed to start: " + String(error?.message ?? error));
+			},
+		);
+	};
+
+	// Start (or not) for this activation, then follow every live edit. The
+	// listener is effect-scoped, so disabling the plugin removes it and stops
+	// the loop with it.
+	ctx.effect(() => {
+		syncBridge();
+		const onVolatileUpdate = () => {
+			try {
+				syncBridge();
+			} catch (error) {
+				ctx.logger?.warn?.("tool-control: cli bridge resync failed: " + String(error?.message ?? error));
+			}
+		};
+		// `ctx.on` returns its own disposer and is fiber-owned, so this listener
+		// dies with the effect — no manual `off` (cordis has none).
+		const disposeListener = ctx.on("loader/volatile-update", onVolatileUpdate);
+		return () => {
+			if (typeof disposeListener === "function") disposeListener();
+			stopBridge();
+		};
+	}, "tool-control.bridge");
 
 	// name -> { name, definition, live, originalBytes }. Read by both search
 	// tools, so it is shared state rather than a per-tool closure.
@@ -2421,6 +2852,10 @@ export function apply(ctx, rawConfig) {
 				...definition,
 				description: summarise(definition.description),
 				parameters: pointerParameters(definition.name),
+				// The PTC declaration renders this schema too; a stub's real shape is
+				// documented by tool_search, so a loose type keeps the entry cheap and
+				// renders as `unknown` (registry-ptc never throws on a schema).
+				output: { schema: {} },
 			};
 		}
 		return definition;
@@ -2520,6 +2955,180 @@ export function apply(ctx, rawConfig) {
 		}
 	};
 
+	let renderingSdk = false;
+
+	/**
+	 * Mark the `renderSdk` window.
+	 *
+	 * `bindings()` feeds BOTH the declaration text and the program callable
+	 * `tools` map, so filtering it outright would make a hidden tool uncallable.
+	 * The flag narrows the reduction to the text the model reads.
+	 */
+	const wrapRenderSdk = (holder, label) => {
+		if (holder === undefined || holder === null) return false;
+		const original = holder.renderSdk;
+		if (typeof original !== "function" || original.__toolControl === true) return false;
+		const wrapped = function renderSdkControl(...args) {
+			if (!config.enabled) return original.apply(this, args);
+			renderingSdk = true;
+			try {
+				return original.apply(this, args);
+			} finally {
+				renderingSdk = false;
+			}
+		};
+		wrapped.__toolControl = true;
+		holder.renderSdk = wrapped;
+		sdkWraps.push({ holder, key: "renderSdk", original });
+		SDK_GATE.installedOn.push(label);
+		return true;
+	};
+
+	/** Shape one PTC binding list the same way the wire list is shaped. */
+	const shapeBindingList = (items) => {
+		SDK_GATE.calls += 1;
+		SDK_GATE.seenCount += items.length;
+		const shaped = [];
+		for (const item of items) {
+			adopt(item, undefined, false);
+			const definition = shapeDefinition(item);
+			if (definition !== undefined) shaped.push(definition);
+		}
+		SDK_GATE.emittedCount += shaped.length;
+		return shaped;
+	};
+
+	/**
+	 * Wrap `bindings(scope, toolStep)` — the 0.3.x PTC seam.
+	 *
+	 * From 0.3.0 on the `run_code` SDK section is rendered by
+	 * `PtcToolRegistry.renderSdk(toolStep)` from `this.bindings(...)`; the Host no
+	 * longer ships `tools.sdkSchemas()` or a separate PTC executor, so the
+	 * declaration text can only be shaped here. `renderSdk` calls `bindings()` on
+	 * every assembly and the method returns a fresh array, which is what makes
+	 * filtering safe: program calls resolve through `binding()` →
+	 * `declaredBindings()`, so a hidden binding stays callable.
+	 */
+	const wrapBindings = (holder, label) => {
+		if (holder === undefined || holder === null) return false;
+		const original = holder.bindings;
+		if (typeof original !== "function" || original.__toolControl === true) return false;
+		const wrapped = function bindingsControl(...args) {
+			const result = original.apply(this, args);
+			if (!config.enabled || !renderingSdk || !Array.isArray(result)) return result;
+			return shapeBindingList(result);
+		};
+		wrapped.__toolControl = true;
+		holder.bindings = wrapped;
+		sdkWraps.push({ holder, key: "bindings", original });
+		SDK_GATE.installedOn.push(label);
+		return true;
+	};
+
+	/** Wrap one registry instance, falling back to its class. */
+	const wrapRegistry = (registry, label) => {
+		if (registry === undefined || registry === null) return;
+		let proto;
+		try {
+			proto = Object.getPrototypeOf(registry);
+		} catch {}
+		if (proto !== undefined && proto !== null && proto !== Object.prototype) {
+			wrapRenderSdk(proto, `${label}(prototype)`);
+			wrapBindings(proto, `${label}(prototype)`);
+		}
+		wrapRenderSdk(registry, `${label}(instance)`);
+		wrapBindings(registry, `${label}(instance)`);
+	};
+
+	/** The agent service, when this Host exposes one. */
+	const agentService = () => {
+		try {
+			if (typeof ctx?.get === "function") {
+				const service = ctx.get("agents", false);
+				if (service !== undefined) return service;
+			}
+		} catch {}
+		const holders = [ctx];
+		try {
+			if (ctx?.root !== undefined) holders.push(ctx.root);
+		} catch {}
+		for (const holder of holders) {
+			try {
+				const service = typeof holder?.get === "function"
+					? holder.get("agents", false)
+					: holder?.agents;
+				if (service !== undefined) return service;
+			} catch {}
+		}
+		return undefined;
+	};
+
+	/**
+	 * Every root registry the Host has selected: the unscoped view and every
+	 * live agent.
+	 *
+	 * A preset mounts its root inside the agent scope, so an unscoped-only
+	 * lookup reaches nothing on this Host; `selectBaseRoot(agent)` is the
+	 * per-scope reader.
+	 */
+	const registryRecords = () => {
+		const found = [];
+		const pushScope = (scope, label) => {
+			for (const key of ["selectBaseRoot", "selectRoot"]) {
+				let select;
+				try {
+					select = tools[key];
+				} catch {
+					continue;
+				}
+				if (typeof select !== "function") continue;
+				try {
+					found.push([select.call(tools, scope), `${label}:${key}`]);
+				} catch {}
+			}
+		};
+		pushScope(undefined, "unscoped");
+		const agents = agentService();
+		if (agents !== undefined && typeof agents.list === "function") {
+			try {
+				for (const agent of agents.list()) pushScope(agent, "agent");
+			} catch {}
+		}
+		return found;
+	};
+
+	/** Install every wrap this Host needs right now; wrapped holders are skipped. */
+	const ensureRegistryWraps = () => {
+		for (const [registry, label] of registryRecords()) wrapRegistry(registry, label);
+		patchSetRoot();
+	};
+
+	/**
+	 * Catch a root registry mounted after this plugin activated.
+	 *
+	 * The preset mounts its root while the profile is still assembling, so the
+	 * one-shot selection above can miss it; `setRoot` is the single entry point
+	 * for every later mount.
+	 */
+	const patchSetRoot = () => {
+		const holders = [tools];
+		try {
+			const proto = Object.getPrototypeOf(tools);
+			if (proto !== null && proto !== Object.prototype) holders.push(proto);
+		} catch {}
+		for (const holder of holders) {
+			const original = holder.setRoot;
+			if (typeof original !== "function" || original.__toolControl === true) continue;
+			const wrapped = function setRoot(registry) {
+				wrapRegistry(registry, "setRoot");
+				return original.apply(this, arguments);
+			};
+			wrapped.__toolControl = true;
+			holder.setRoot = wrapped;
+			sdkWraps.push({ holder, key: "setRoot", original });
+			SDK_GATE.bootstrapped.push(holder === tools ? "setRoot(instance)" : "setRoot(prototype)");
+		}
+	};
 	/**
 	 * Get the control onto the PTC SDK render path, whichever seam this Host has.
 	 *
@@ -2545,6 +3154,7 @@ export function apply(ctx, rawConfig) {
 		}
 		for (const record of executorRecords()) wrapExecutor(record?.executor);
 		patchSetExecutor();
+		ensureRegistryWraps();
 
 		// Directly resolve and wrap PtcExecutor.prototype from the host's ptc executor package
 		try {
@@ -2577,6 +3187,10 @@ export function apply(ctx, rawConfig) {
 		};
 		for (const key of ["register", "schemas", "definitions", "selectExecutor", "setExecutor", "sdkSchemas"]) {
 			parts.push(`${key}=${typeOf(key)}`);
+		}
+		for (const [registry, label] of registryRecords()) {
+			parts.push(`root(${label}).bindings=${typeof registry?.bindings}${registry?.bindings?.__toolControl === true ? "(wrapped)" : ""}`);
+			break;
 		}
 		const executors = executorRecords().filter((record) => record?.executor !== undefined);
 		parts.push(`executors=${executors.length}`);
@@ -2929,6 +3543,11 @@ export function apply(ctx, rawConfig) {
 								ok: true,
 								value: {
 									tools: rows,
+									// The card shows the exclusion list as text. An empty stored
+									// list MEANS "use the defaults" (see resolveBridgeConfig), so
+									// the resolved defaults travel with the payload — otherwise
+									// the box would render empty while a real list is in force.
+									cliBridgeDefaults: [...DEFAULT_CLI_BRIDGE.exclude],
 									fallbackMode: config.fallbackMode,
 									globalMode: config.mode,
 									passthrough: [...config.passthrough],
@@ -3043,6 +3662,46 @@ export function apply(ctx, rawConfig) {
 			"tool-control.notice",
 		);
 	}
+
+	// ---------------------------------------------------------------------
+	// The shell-command mirror. Deliberately SHORT: a paragraph that explains
+	// the bridge at length would spend the context it exists to save. It names
+	// the entry point and the one decision that matters — when to prefer the
+	// CLI over a native call.
+	// ---------------------------------------------------------------------
+	// Registered unconditionally and gated INSIDE `text`: a section registered
+	// only when the option was on at activation could never appear after a live
+	// switch-on, because the assembly would already be built. Returning "" is
+	// the documented way for a section to contribute nothing, so an off switch
+	// still costs zero bytes.
+	ctx.effect(
+		() =>
+			ctx.systemPrompt.section({
+				name: "tool-control:cli-bridge",
+				order: 10_001,
+				text: () => {
+					const live = currentBridgeConfig();
+					if (!live.enabled || !live.promptNotice) return "";
+					const excluded = live.exclude;
+					return (
+						"Every callable tool is also reachable as a shell command, which costs its output " +
+						"instead of its JSON Schema: run `dsh-tool help` for the full usage (answered " +
+						"locally, no round trip), `dsh-tool catalog` to list every tool name, and " +
+						"`dsh-tool call <name> <json-arguments>` to invoke one. It dispatches through the " +
+						"same registry as a native call, so permissions and error shapes are identical. " +
+						"Prefer a native call when you already know the arguments; prefer `dsh-tool` when " +
+						"you would otherwise read a large schema into the conversation just to use it once." +
+						(excluded.length > 0
+							? " Exceptions, which must be called natively: " +
+								excluded.slice(0, 8).join(", ") +
+								(excluded.length > 8 ? ", ..." : "") +
+								"."
+							: "")
+					);
+				},
+			}),
+		"tool-control.bridge-notice",
+	);
 
 	// Report what actually happened, once startup traffic has settled. A timed
 	// report is used rather than an immediate log because the MCP tool

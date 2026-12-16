@@ -718,3 +718,200 @@ schema，整份工具面由 `tools:sdk` 段落承载，而那段是 `render(regi
 
 **验证**：本机实测 6 个 free-search 工具全部解析为 `dsh-free-search`（`web_search` 仍是
 `dsh-tool-web`，未知工具仍是 `builtin` 哨兵）；索引一轮 ~300 ms / 417 条。
+
+## 1.9.0：工具 CLI 化 —— 让一次调用只花它的输出
+
+**问题**：把工具 schema 压缩到「按需读取」之后，仍有固定开销：模型要先
+`tool_search { details: true }` 把 schema 读进上下文，才能真正调用。一个只用一次的
+工具，schema 读进来就再也用不上了。
+
+**做法**：把每个已注册工具**同时**暴露成一条 shell 命令。模型执行
+`dsh-tool call read '{"file_path":"a.txt"}'`，进入上下文的只有 stdout，schema 从不进上下文。
+`dsh-tool help` 在本地生成、零往返，所以「先 help」这一步也不花钱。
+
+```
+模型 → bash → dsh-tool ──写请求文件──► <spool>/<sessionId>/req/<id>.json
+                                            │ 插件内轮询（默认 25ms）
+                                            ▼
+                            ctx.agents.get(DSH_SESSION_ID) → 活体 agent
+                            ctx.agents.withInitiator(agent, () =>
+                              ctx.tools.execute({ name, callId, arguments,
+                                                  agent, signal, parent: Symbol() }))
+                                            │
+dsh-tool 轮询 ◄──写响应文件── <spool>/<sessionId>/res/<id>.json ─┘
+   └─► stdout（唯一进入模型上下文的部分）
+```
+
+### 为什么不是「CLI 直接调工具」
+
+派发入口 `tools.execute` 需要活体 `agent` 实例；web 端口需要浏览器 launch-token / cookie；
+`dsh-sdk-jsonrpc-server` 是 stdio 独占且会**新建** agent。所以只能「插件在 host 内做桥、
+CLI 做壳」。这也正是「无感」成立的原因：桥走的是**同一个** `ToolRuntime.execute`，
+pre-policy → guards → around-dispatch → post-policy → finalizeContent 全链一致，
+权限、scope、错误物化形状与原生调用完全相同。
+
+`parent` token 不是伪造：注册表只判 `parent !== undefined`，而「一次嵌套派发」正是这条 CLI
+调用的真实语义 —— 和 `run_code` 调用子工具建立的关系一模一样。它同时让 **PTC 预设会话**
+也能用：那种会话里直接调用会被折叠成 `only run_code is callable directly`，嵌套派发则不会。
+
+### 会话来源是怎么知道的
+
+不需要任何传参。`dsh-shell-env` 在每次 bash/pwsh 执行时按 `execution.agent.session.header.id`
+注入 `DSH_SESSION_ID`；本插件再用**同一套官方机制** `ctx.shellEnv.register()` 追加三个变量
+（与 `dsh-web-app` 注入 `DSH_WEB_URL` 完全同构）：
+
+| 变量 | 含义 |
+|---|---|
+| `DSH_TOOL_CLI_ROOT` | spool 根目录 |
+| `DSH_TOOL_CLI_BIN` | 本安装的启动器绝对路径 |
+| `DSH_TOOL_CLI_PROTOCOL` | 线协议版本 |
+
+### 跨系统兼容
+
+**同一份代码，无平台分支**，平台敏感性只有五处，全部落在 Node 内置能力上：
+
+| 风险点 | 处理 |
+|---|---|
+| 会话身份 | 走 `shellEnv` 注入，与平台无关 |
+| 原子写 | 自带 `writeAtomic`：同目录 `wx` 临时文件 + rename；win32 的 EACCES/EBUSY/EPERM 按 20ms→200ms 退避重试 8 次（参数照抄 `@deepseek-ai/dsh-atomic-write`，因为插件解析不到那个包） |
+| 文件监听 | **不用 `fs.watch`**（Windows 与网络盘不可靠），纯轮询 + 退避 |
+| 可执行入口 | 不依赖 shebang、不查 PATH：启动时按平台生成 `dsh-tool`（POSIX `#!/bin/sh`）或 `dsh-tool.cmd`（`@echo off`），内部写死解释器与入口的绝对路径 |
+| 解释器 | 桌面端 `process.execPath` 是 Electron，wrapper 自动带 `ELECTRON_RUN_AS_NODE=1` |
+
+代码里 `process.platform` 只出现两次，都在上面的降级路径中。
+
+### 用法
+
+```bash
+dsh-tool help                    # 本地生成，零往返
+dsh-tool catalog --deferred      # 列出被压缩/隐藏但仍可调用的工具
+dsh-tool search screenshot click --details
+dsh-tool schema read             # 只读一个工具的精确 schema
+dsh-tool call read '{"file_path":"README.md"}'
+echo '{"pattern":"TODO","path":"src"}' | dsh-tool call grep -
+```
+
+退出码：`0` 成功，`1` 工具或桥报错，`2` 不在 DSH 会话内，`3` 等待桥超时（通常意味着插件被停用）。
+
+### 配置（默认关闭）
+
+```yaml
+cliBridge:
+  enabled: false        # 总开关（设置卡片可改，热生效，无需重启）
+  spoolRoot: ""         # "" = $DSH_HOME/run/tool-cli
+  pollMs: 25            # host 侧轮询间隔
+  callTimeoutMs: 120000 # 单次调用上限，超时回 TIMEOUT
+  maxConcurrent: 4      # 在途调用上限，超出则明确拒绝而非静默排队
+  promptNotice: true    # 给模型一段短提示（刻意极短，否则省下的 context 又被吃掉）
+  exclude:              # 桥不接管的工具（默认子代理族，见下）
+    - subagent
+    - spawn_teammate
+    - send_message
+```
+
+关闭后，插件其余行为（缩减、`tool_search`、设置卡片）零变化；桥的轮询与 shellEnv 贡献者
+都由 `ctx.effect` 托管，停用即清理，无残留定时器。
+
+### 设置卡片上的开关（1.9.1）
+
+`cliBridge` **整块**声明为 `.volatile()`，不只是 `enabled`。这不是为了整齐，而是两个机制各要一份：
+
+- `dsh-settings` 只服务 volatile 路径上的字段（`isVolatilePath`），volatile **祖先**覆盖其下每一个
+  子路径 —— 否则卡片既拿不到这个字段，写也会被 Host 以
+  `Config field "cliBridge" is not volatile` 拒绝；
+- 只有 volatile 变更会让 loader 走 `_commitVolatile()` **原地提交并 emit
+  `loader/volatile-update`**，而不是重启插件 fiber。重启也能跑起来，但那样"开关"就得等重启
+  才生效 —— 这正是要避免的。
+
+于是桥的启停由 `syncBridge()` 承担：激活时跑一次，之后每次 `loader/volatile-update` 再跑一次，
+按当前活配置决定启动、停止、或（只在 `spoolRoot` / `pollMs` / `callTimeoutMs` 变化时）重启。
+带代数计数器，所以快速的 开→关→开 不会留下两个轮询循环抢同一个 spool 目录。关闭时连
+`DSH_TOOL_CLI_*` 的 shellEnv 贡献者一起撤掉，之后新开的 shell 不会再被告知一个已经关闭的目录。
+
+### 为什么子代理工具默认不走桥
+
+桥的派发**不写会话时间线**（它的输出就是 bash 的 stdout）。对绝大多数工具这是优点：零额外
+context。但对子代理族不是：通过桥跑 `spawn_teammate` / `subagent` / `send_message`，会在 Web GUI 里
+生成一个**没有父工具调用可挂靠**的会话 —— 前端只能渲染成孤立会话，"谁派生的"这条关系直接丢失。
+
+所以这一族被列入 `cliBridge.exclude`：**只能原生调用**。这是**桥侧的名单**，不是工具模式 ——
+`tool_search`、`tool_catalog`、设置卡片的工具列表**照常显示它们**，原生调用完全不受影响；只是
+`dsh-tool catalog` 不列、`dsh-tool schema` 不给、`dsh-tool call` 明确回 `TOOL_EXCLUDED` 并提示改用原生调用。
+
+四处（catalog / search / schema / call）统一过滤是刻意的：能被搜到却调不了，比搜不到更糟。
+
+**空列表 = 用默认值**，不是"什么都不排除"。清空输入框离误把子代理工具交给桥只有一次按键，
+而那个错误的后果是前端满屏孤立会话，所以"不排除任何东西"无法从卡片表达；卡片上的「恢复默认」
+就是把框清空。
+
+### 安全与边界
+
+- **不引入任何网络端口**。spool 目录在 `$HOME` 下、权限 `0700`，请求只可能来自同一用户；
+- `sessionId` 必须解析到**活体** agent，否则回 `SESSION_GONE`，不会跨会话派发；
+- 请求文件**先删再派发**（claim-by-rename），保证 at-most-once，崩溃也不会重启后重跑；
+- 协议版本不匹配回 `PROTOCOL_MISMATCH`，不猜测、不降级兼容。
+
+### 测试
+
+`test/bridge.test.js`，`node --test`，13 项全绿：原子写不残留临时文件、wrapper 按平台生成、
+spool 往返派发、`SESSION_GONE`、`PROTOCOL_MISMATCH`、工具失败物化为 `isError`、
+`help` 在无桥无会话时仍可用、非会话退出码 2、`stop()` 后不再应答；1.9.1 新增四项：
+`exclude` 空值回落默认、volatile 引用解包（含"下一次读就见到新值"）、桥不广告被排除的工具、
+被排除工具的错误码 `TOOL_EXCLUDED` 原样透传到 CLI。
+
+## 1.9.1：桥的开关上卡片 + 子代理工具不再走桥
+
+两件事，都源于同一次反馈：「加个开关，需要排除子代理相关功能工具，影响到前端显示」。
+
+**① 开关。** 之前只能改配置行再重启。现在设置卡片上直接有开关，且**热生效**。
+做法是把 `cliBridge` 整块声明为 `.volatile()`（不只是 `enabled`）：
+
+- `dsh-settings` 的 `isVolatilePath` 只在 volatile 路径上放行，volatile 祖先覆盖全部子路径；
+  不标的话卡片拿不到字段，写也会被 Host 拒绝；
+- volatile 变更走 loader 的 `_commitVolatile()`，**原地提交并 emit `loader/volatile-update`**，
+  不重启 fiber —— 这才是"开关不需要重启"的技术前提。
+
+启停由 `syncBridge()` 承担：激活跑一次，之后每次 `loader/volatile-update` 再跑一次；带代数
+计数器，快速的 开→关→开 不会留下两个轮询循环抢同一个 spool 目录。关闭时连 `DSH_TOOL_CLI_*` 的
+shellEnv 贡献者一起撤掉，新开的 shell 不会再被告知一个已关闭的目录。
+
+**② 排除子代理工具。** 桥的派发不写会话时间线（输出就是 bash stdout），所以通过桥跑
+`spawn_teammate` / `subagent` / `send_message`，会在 Web GUI 里生成一个**没有父工具调用可挂靠**的
+会话 —— 前端只能渲染成孤立会话。因此这一族进了 `cliBridge.exclude`，只能原生调用。
+
+关键点：这是**桥侧名单，不是工具模式**。`tool_search`、`tool_catalog`、设置卡片的工具列表**照常
+显示它们**，原生调用完全不受影响；只是 `dsh-tool catalog` 不列、`dsh-tool schema` 不给、
+`dsh-tool call` 回 `TOOL_EXCLUDED` 并提示改用原生调用。四处（catalog / search / schema / call）统一过滤 ——
+能被搜到却调不了，比搜不到更糟。
+
+**空列表 = 用默认值**，不是"什么都不排除"：清空输入框离误把子代理工具交给桥只有一次按键，
+而那个错误的后果是前端满屏孤立会话。卡片上的「恢复默认」就是把框清空。
+
+测试从 9 项增到 13 项，新增：`exclude` 空值回落默认、volatile 引用解包（含"下一次读就见到新值"）、
+桥不广告被排除的工具、`TOOL_EXCLUDED` 错误码原样透传到 CLI。
+
+## 1.9.2：适配 DSH 0.3.0-rc.2 的 PTC 声明接缝
+
+**症状。** PTC 预设下系统提示词又回到 ~34k token：`## Writing code for run_code` 单段 98,188 字符（约占 91%），
+71 个工具全部以完整 schema 出现，`hidden` 形同虚设；`tool_control stats` 里 `PTC SDK control: NOT wrapped; renderer calls: 0`，
+surface probe 全是 `undefined`。native 预设的 wire 列表仍是正常缩减的 —— 只有 PTC 的 SDK 文本没被碰到。
+
+**根因。** 0.3.0-rc.2 换掉了 PTC 的渲染路径：`tools.sdkSchemas()` 与 `@deepseek-ai/dsh-tool-executor-ptc` 都不再存在，
+`run_code` 的声明改由 `@deepseek-ai/dsh-tool-registry-ptc` 的 `PtcToolRegistry.renderSdk(toolStep)` 生成，数据来自
+`this.bindings(scope, toolStep)`。1.9.1 包住的 `renderSdk(definitions[])` / `sdkSchemas()` 两个接缝在新版上根本不会被调用，
+而 `assembly.tools` 在 PTC 下只有一个 `run_code`，所以按 wire 列表做的缩减也影响不到那段文本。
+
+**修法。** 新增 0.3.x 的接缝：包住 `PtcToolRegistry.prototype.bindings()` 与 `renderSdk()`。
+
+- 只在 `renderSdk` 的调用窗口内改写返回值；程序里真正调用工具走的 `binding()` → `declaredBindings()` 不受影响，
+  `hidden` 的工具仍然可调用，只是不再出现在声明里。
+- 注册表发现按 agent 走：`ctx.get("agents", false)` → `agents.list()` → `tools.selectBaseRoot(agent)`，
+  并在 `tools.setRoot` 上挂钩子接住之后挂载的 root；每次 `system-prompt/assemble` 都会重新扫描，已包过的直接跳过。
+- `agentService()` 只用 `ctx.get("agents", false)` 这类非严格读取，`ctx.root` 兜底也包在 try/catch 里 ——
+  Cordis 对未声明 inject 的属性会直接抛 `cannot get property "root" without inject`，不能裸读。
+- `stub` 的定义同时把输出 schema 置空（`output: { schema: {} }`）：`renderToolsSdk` 连输出类型一起渲染，只砍参数省不下多少。
+- `tool_control stats` 的 `PTC SDK control` 一行现在会显示 wrapped / renderer calls / schemas in-out，用来确认控制确实在渲染路径上。
+
+**实测。** PTC 预设预览 102,002 → 40,269 字符（≈34.0k → 13.4k tok）；stub 输出 schema 也瘦身后约 34,256 字符（≈11.4k tok）。
+`tool_control stats`：wrapped，renderer calls 41，schemas 2911 → 1763，full 13 / stub 30 / hidden 28。
+`node --check lib/index.js` 通过，`node --test test/*.test.js` 13/13 通过。

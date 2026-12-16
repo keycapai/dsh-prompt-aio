@@ -120,3 +120,53 @@
         # withheld descriptions and arguments via tool_search details:true.
         # Omitted entirely when nothing is reduced.
         promptNotice: true
+        # Shell-command bridge: every callable tool also becomes `dsh-tool ...`,
+        # so a call costs its stdout instead of its JSON Schema. OFF by default:
+        # it writes a spool directory under the DSH home and runs a poll loop,
+        # which should be an explicit choice.
+        #
+        # The CLI needs no arguments and no config: the harness already exports
+        # DSH_SESSION_ID into every bash/pwsh execution, and this plugin adds
+        # DSH_TOOL_CLI_ROOT / DSH_TOOL_CLI_BIN / DSH_TOOL_CLI_PROTOCOL through
+        # the shell-env registry, so a command run inside a session knows which
+        # session it belongs to. Dispatch happens in-process against the SAME
+        # registry a native call reaches, so permissions, scopes and error
+        # shapes are identical — and it works in a PTC-preset session, where
+        # only run_code is callable directly.
+        #
+        #   enabled: false        # master switch
+        #   spoolRoot: ""         # "" = $DSH_HOME/run/tool-cli
+        #   pollMs: 25            # host-side poll interval
+        #   callTimeoutMs: 120000 # per-call ceiling before ABORTED/TIMEOUT
+        #   maxConcurrent: 4      # in-flight calls before the bridge pushes back
+        #   promptNotice: true    # one short paragraph telling the model it exists
+        # The WHOLE block is volatile, so the settings card can flip it and
+        # the bridge starts or stops WITHOUT a fiber restart. `exclude` is the
+        # bridge-only blocklist: the subagent family is there because the
+        # bridge does not write the session timeline, so a teammate spawned
+        # through it would render in the Web GUI with no parent call. Those
+        # tools stay native-only; tool_search and the tool list still show
+        # them. An EMPTY exclude list means "use the defaults", not "exclude
+        # nothing" — clearing a text box should not hand the bridge a tool
+        # family whose misuse is invisible until the UI looks broken.
+        cliBridge:
+          enabled: false
+          spoolRoot: ""
+          pollMs: 25
+          callTimeoutMs: 120000
+          maxConcurrent: 4
+          promptNotice: true
+          exclude:
+            - subagent
+            - subagent_fork
+            - subagent_codex
+            - subagent_claude_code
+            - spawn_teammate
+            - list_agents
+            - send_message
+            - interrupt_agent
+            - wait_agent
+            - team_task_create
+            - team_task_list
+            - team_task_get
+            - team_task_update
